@@ -31,6 +31,9 @@ PROGRAMS = {
 _SPEC = importlib.util.spec_from_file_location("mobile_report", Path(__file__).with_name("mobile-bench-report.py"))
 mobile_report = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(mobile_report)
+_LEANPCS = importlib.util.spec_from_file_location("leanpcs_bench", Path(__file__).with_name("leanpcs_bench.py"))
+leanpcs = importlib.util.module_from_spec(_LEANPCS)
+_LEANPCS.loader.exec_module(leanpcs)
 
 
 def require(condition, message):
@@ -109,10 +112,13 @@ def expected_benchmarks():
     names.update(f"leanxmss-100-{count}thread" for count in (1, 4, 8))
     names.update(f"aggregate-leanxmss-100-{arity}to1{suffix}"
                  for arity in (2, 4) for suffix in ("-16thread", "-1thread", "-4thread", "-8thread"))
+    names.update(leanpcs.BENCHMARKS)  # Tom Wambsgans' PCS-openings-aggregation + leanPCS records, see leanpcs_bench.py.
     return sorted(names)
 
 
 def expected_results(benchmark):
+    if benchmark in leanpcs.BENCHMARKS:
+        return leanpcs.result_names(benchmark)
     return [benchmark + "-first", benchmark + "-node"] if benchmark.startswith("aggregate-") else [benchmark]
 
 
@@ -120,6 +126,9 @@ def workload(name):
     threads = re.search(r"-(\d+)thread(?:-|$)", name)
     count = int(threads[1]) if threads else None
     clean = re.sub(r"-\d+thread", "", name)
+    case = clean.removesuffix("-" + leanpcs.ALL)
+    if case in leanpcs.BENCHMARKS:
+        return leanpcs.CASES[case]["title"], leanpcs.CASES[case]["workload"], leanpcs.SOURCE_PATH, "program", count
     if clean in PROGRAMS:
         return (*PROGRAMS[clean], "program", count)
     tree = re.fullmatch(r"aggregate-leanxmss-100-(2|4)to1-(first|node)", clean)
@@ -234,6 +243,13 @@ def run_desktop(plan, testbed, benchmark, executable):
         require(os.environ.get("GITHUB_REPOSITORY") == source["repository"], "CI repository does not match plan")
         require(os.environ.get("GITHUB_RUN_ID") == str(source["run_id"]), "CI run does not match plan")
     machine = hardware(testbed)
+    if benchmark in leanpcs.BENCHMARKS:
+        # --executable is the directory `leanpcs_bench.py prepare` filled (binary, index, sources); building is untimed.
+        counts, samples = leanpcs.measure(benchmark, executable, plan["rounds"], now)
+        document = {"schema_version": 2, "snapshot": source, "plan_id": digest(plan), "testbed": testbed,
+                    "benchmark": benchmark, "machine": machine, "threads": counts, "samples": samples}
+        desktop_rows(document, plan, testbed, benchmark)
+        return document
     count = workload(expected_results(benchmark)[0])[4]
     integer(count, 1024)
     environment = dict(os.environ, LEANVM_NUM_THREADS=str(count))
@@ -271,9 +287,12 @@ def desktop_rows(document, plan, testbed, benchmark):
     machine = document["machine"]
     validate_machine(machine, desktop=True)
     require(machine["arch"] == testbed, "desktop architecture mismatch")
-    count = integer(document["threads"], 1024)
-    explicit = workload(expected_results(benchmark)[0])[4]
-    require(explicit == count, "named thread count mismatch")
+    if benchmark in leanpcs.BENCHMARKS:
+        count = leanpcs.thread_counts(document["threads"], machine)
+    else:
+        count = integer(document["threads"], 1024)
+        explicit = workload(expected_results(benchmark)[0])[4]
+        require(explicit == count, "named thread count mismatch")
     samples = document["samples"]
     require(len(samples) == plan["rounds"], "incomplete desktop rounds")
     require(all(type(sample["round"]) is int for sample in samples), "invalid round")
@@ -285,8 +304,14 @@ def desktop_rows(document, plan, testbed, benchmark):
         require(previous <= measured <= datetime.now(timezone.utc), "stale or unordered desktop sample")
         previous = measured
         require(type(sample["exit_code"]) is int and sample["exit_code"] == 0, "failed desktop proof")
+        if benchmark in leanpcs.BENCHMARKS:
+            require(sample["threads"] == count, "inconsistent desktop threads")
+            leanpcs.validate_results(sample["results"], benchmark, count)
+            continue
         require(type(sample["threads"]) is int and sample["threads"] == count, "inconsistent desktop threads")
         validate_metrics(sample["results"], benchmark)
+    if benchmark in leanpcs.BENCHMARKS:
+        return leanpcs_rows(samples, plan, machine, benchmark, count)
     rows = []
     for name in expected_results(benchmark):
         title, description, path, category, _ = workload(name)
@@ -303,6 +328,23 @@ def desktop_rows(document, plan, testbed, benchmark):
                         "verify_seconds": [sample["results"][name]["verify"]["value"] / 1e9 for sample in samples]}
         rows.append(row(title, description, path, category, count, timings, machine, plan["snapshot"],
                         samples[-1]["measured_at"], verification, peak_memory, memory_method))
+    return rows
+
+
+def leanpcs_rows(samples, plan, machine, benchmark, counts):
+    rows = []
+    for name, count in zip(expected_results(benchmark), counts):
+        title, description, path, category, _ = workload(name)
+        metrics = [sample["results"][name] for sample in samples]
+        timings = [result["latency"]["value"] / 1e9 for result in metrics]
+        verification = {"verified_proofs": len(samples), "total_proofs": len(samples),
+                        "method": leanpcs.VERIFICATION_METHOD, "proof_sha256": leanpcs.CASES[benchmark]["proof_sha256"]}
+        result_row = row(title, description, path, category, count, timings, machine, plan["snapshot"],
+                         samples[-1]["measured_at"], verification, max(result["peak-memory"]["value"] for result in metrics),
+                         leanpcs.MEMORY_METHOD, leanpcs.thread_label(name, count))
+        result_row["phase_seconds"] = {phase: [result["phase-seconds"][phase] for result in metrics]
+                                       for phase in leanpcs.CASES[benchmark]["phases"]}
+        rows.append(result_row)
     return rows
 
 
@@ -363,7 +405,8 @@ def validate(snapshot):
     required = {"id", "program", "workload", "category", "machine", "threads", "median_seconds", "min_seconds",
                 "max_seconds", "samples_seconds", "measured_at", "verification", "peak_memory_bytes", "peak_memory_method"}
     for result in results:
-        require(required <= result.keys() and result.keys() <= required | {"timestamp_basis"}, "invalid result fields")
+        require(required <= result.keys() and result.keys() <= required | {"timestamp_basis", "phase_seconds"},
+                "invalid result fields")
         require(isinstance(result["id"], str) and re.fullmatch(r"[0-9a-f]{24}", result["id"]), "invalid result id")
         require(result["id"] not in seen, "duplicate result")
         seen.add(result["id"])
@@ -389,6 +432,14 @@ def validate(snapshot):
         require(isinstance(samples, list) and 0 < len(samples) <= 100, "invalid samples")
         for sample in samples:
             positive(sample)
+        if "phase_seconds" in result:  # Program-reported phase times per sample (leanPCS: S inner_wall/outer_prove).
+            phases = result["phase_seconds"]
+            require(isinstance(phases, dict) and 0 < len(phases) <= 16, "invalid phase timings")
+            for phase, values in phases.items():
+                text(phase)
+                require(isinstance(values, list) and len(values) == len(samples), "phase timings do not match samples")
+                for value in values:
+                    positive(value)
         for field in ("median_seconds", "min_seconds", "max_seconds"):
             positive(result[field])
         integer(result["peak_memory_bytes"], mobile_report.MAX_SAFE_INTEGER)

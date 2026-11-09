@@ -8,6 +8,8 @@ on:
       - 'scripts/test_benchmark_site.py'
       - 'scripts/mobile-bench-*.py'
       - 'scripts/test_mobile_bench_report.py'
+      - 'scripts/leanpcs_bench.py'
+      - 'bench-leanpcs/**'
       - '.github/workflows/benchmark-site.yml'
       - '.github/workflows/mobile-bench.yml'
   schedule:
@@ -127,18 +129,26 @@ jobs:
                       raise SystemExit(f"native build does not enable {feature}")
           PY
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !startsWith(matrix.benchmark, 'leanpcs-') }}
         with:
           key: website-${{ matrix.testbed.name }}-${{ steps.cpu.outputs.model }}
       - name: Build pinned benchmark CLI
+        if: ${{ !startsWith(matrix.benchmark, 'leanpcs-') }}
         run: cargo build --release --locked -p leanvm-cli
+      - name: Fetch, verify, patch, build, index and check the leanPCS record (untimed)
+        if: ${{ startsWith(matrix.benchmark, 'leanpcs-') }}
+        env:
+          BENCHMARK: ${{ matrix.benchmark }}
+        run: python3 scripts/leanpcs_bench.py prepare --benchmark "$BENCHMARK" --work "$RUNNER_TEMP/leanpcs"
       - name: Measure and verify every planned sample
         env:
           TESTBED: ${{ matrix.testbed.name }}
           BENCHMARK: ${{ matrix.benchmark }}
+          EXECUTABLE: ${{ startsWith(matrix.benchmark, 'leanpcs-') && format('{0}/leanpcs', runner.temp) || 'target/release/leanvm' }}
         run: |
           python3 scripts/benchmark_site.py run-desktop \
             --plan snapshot-plan/plan.json --testbed "$TESTBED" --benchmark "$BENCHMARK" \
-            --executable target/release/leanvm --output result.json
+            --executable "$EXECUTABLE" --output result.json
       - uses: actions/upload-artifact@v4
         with:
           name: snapshot-result-desktop-${{ matrix.testbed.name }}-${{ matrix.benchmark }}

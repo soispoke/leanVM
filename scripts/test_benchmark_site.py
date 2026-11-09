@@ -18,6 +18,8 @@ def desktop_fixture(plan, testbed, benchmark):
     machine = {"name": f"Test {testbed}", "arch": testbed, "os": "Linux test", "cpu": f"Test {testbed}",
                "logical_cpus": 16, "memory_bytes": 64 * 1024 ** 3}
     machine["id"] = site.machine_id(machine)
+    if benchmark in site.leanpcs.BENCHMARKS:
+        return leanpcs_fixture(plan, testbed, benchmark, machine)
     count = site.workload(site.expected_results(benchmark)[0])[4] or 16
     samples = []
     for number in range(1, plan["rounds"] + 1):
@@ -31,6 +33,22 @@ def desktop_fixture(plan, testbed, benchmark):
         samples.append({"round": number, "measured_at": MEASURED, "exit_code": 0, "threads": count, "results": results})
     return {"schema_version": 2, "snapshot": deepcopy(plan["snapshot"]), "plan_id": site.digest(plan),
             "testbed": testbed, "benchmark": benchmark, "machine": machine, "threads": count, "samples": samples}
+
+
+def leanpcs_fixture(plan, testbed, benchmark, machine):
+    case = site.leanpcs.CASES[benchmark]
+    counts = [16, machine["logical_cpus"]]
+    samples = []
+    for number in range(1, plan["rounds"] + 1):
+        value = (1, 9, 2)[(number - 1) % 3] * 1_000_000_000
+        results = {name: {"latency": {"value": value, "lower_value": value, "upper_value": value},
+                          "proof-size": {"value": case["proof_bytes"]}, "proof-sha256": {"value": case["proof_sha256"]},
+                          "threads": {"value": count}, "peak-memory": {"value": (7, 3, 5)[(number - 1) % 3] * 1024 ** 2},
+                          "phase-seconds": {phase: 0.5 for phase in case["phases"]}}
+                   for name, count in zip(site.expected_results(benchmark), counts)}
+        samples.append({"round": number, "measured_at": MEASURED, "exit_code": 0, "threads": counts, "results": results})
+    return {"schema_version": 2, "snapshot": deepcopy(plan["snapshot"]), "plan_id": site.digest(plan),
+            "testbed": testbed, "benchmark": benchmark, "machine": machine, "threads": counts, "samples": samples}
 
 
 def mobile_fixture(plan, platform):
@@ -481,6 +499,54 @@ class SnapshotTests(unittest.TestCase):
         for mutation in ({"generated_at": CREATED}, {"snapshot": self.plan["snapshot"]}, {"schema_version": 2}):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 site.validate(dict(empty, **mutation))
+
+    def test_leanpcs_records_publish_both_thread_counts_with_pinned_proofs_and_phases(self):
+        self.assertIn("leanpcs-p25", self.plan["desktop"]["benchmarks"])
+        self.assertIn("leanpcs-s5", self.plan["desktop"]["benchmarks"])
+        snapshot = self.publish()
+        for title, phases, sha in (("leanPCS P-25", {"setup", "prover", "in_process_total"}, "2c98fd56"),
+                                   ("leanPCS S-5", {"inner_wall", "outer_prove", "total_to_file"}, "7a5ef643")):
+            rows = [row for row in snapshot["results"] if row["program"]["name"] == title]
+            self.assertEqual(len(rows), 4)  # x86-64 and arm64, at 16 threads and at every available CPU.
+            self.assertEqual({row["threads"]["count"] for row in rows}, {16})
+            self.assertEqual(len({row["threads"]["label"] for row in rows}), 2)
+            for row in rows:
+                self.assertEqual(set(row["phase_seconds"]), phases)
+                self.assertTrue(row["verification"]["proof_sha256"].startswith(sha))
+                self.assertTrue(row["program"]["source_url"].endswith("/scripts/leanpcs_bench.py"))
+
+    def test_leanpcs_wrong_proof_or_thread_counts_cannot_replace_snapshot(self):
+        path = self.artifacts / "snapshot-result-desktop-x86-64-leanpcs-s5" / "result.json"
+        original = site.load(path)
+        name = "leanpcs-s5-allcpus"
+        mutations = [lambda d: d["samples"][1]["results"][name]["proof-sha256"].update(value="0" * 64),
+                     lambda d: d["samples"][1]["results"][name]["proof-size"].update(value=824767),
+                     lambda d: d["samples"][1]["results"][name]["phase-seconds"].pop("inner_wall"),
+                     lambda d: d.update(threads=[16, 17]),
+                     lambda d: d.update(threads=[8, 16]),
+                     lambda d: d["samples"][0].update(threads=[16, 8])]
+        for number, mutate in enumerate(mutations):
+            with self.subTest(mutation=number):
+                document = deepcopy(original)
+                mutate(document)
+                self.save(path, document)
+                self.assert_refused_without_mutation()
+
+    def test_leanpcs_measurement_fails_loudly_on_a_wrong_proof(self):
+        work = self.root / "leanpcs"
+        (work / "bin").mkdir(parents=True)
+        binary = work / "bin" / "prove_membership"
+        binary.write_text("#!/bin/sh\nprintf 'not the record proof' > \"$1\"\n"
+                          "echo 'whole-coset fallbacks             : 0'\n")
+        binary.chmod(0o755)
+        (work / "prepared.json").write_text(json.dumps({
+            "benchmark": "leanpcs-p25", "tree": site.leanpcs.PATCHES[-1][2], "binary_sha256": site.leanpcs.sha256_file(binary),
+            "proof_sha256": site.leanpcs.CASES["leanpcs-p25"]["proof_sha256"]}))
+        with self.assertRaisesRegex(ValueError, "PROOF SHA256 MISMATCH"):
+            site.leanpcs.measure("leanpcs-p25", work, 1, site.now)
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        with self.assertRaisesRegex(ValueError, "changed since preparation"):
+            site.leanpcs.measure("leanpcs-p25", work, 1, site.now)
 
 
 if __name__ == "__main__":

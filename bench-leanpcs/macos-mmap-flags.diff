@@ -1,0 +1,17 @@
+diff --git a/crates/s_rec/src/trace/prog.rs b/crates/s_rec/src/trace/prog.rs
+index 4c8cc7e..b40c85e 100644
+--- a/crates/s_rec/src/trace/prog.rs
++++ b/crates/s_rec/src/trace/prog.rs
+@@ -162,9 +162,10 @@ pub fn load_prog_flat(path: &str) -> Prog {
+     use std::os::fd::AsRawFd;
+     let f = std::fs::File::open(path).expect("open prog flat");
+     let len = f.metadata().expect("stat prog flat").len() as usize;
+-    // PROT_READ = 1, MAP_PRIVATE = 2, MAP_POPULATE = 0x8000
++    // PROT_READ = 1, MAP_PRIVATE = 2, MAP_POPULATE = 0x8000 (Linux only; 0x8000 means something else on macOS)
++    let flags = if cfg!(target_os = "linux") { 2 | 0x8000 } else { 2 };
+     // SAFETY: read-only private mapping of a file we never write; leaked for the life of the process.
+-    let base = unsafe { mmap(std::ptr::null_mut(), len, 1, 2 | 0x8000, f.as_raw_fd(), 0) };
++    let base = unsafe { mmap(std::ptr::null_mut(), len, 1, flags, f.as_raw_fd(), 0) };
+     assert!(base as isize != -1, "mmap prog flat");
+     let b: &'static [u8] = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
+     assert_eq!(&b[0..8], FLAT_MAGIC);
